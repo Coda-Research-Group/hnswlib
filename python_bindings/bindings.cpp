@@ -348,6 +348,54 @@ class Index {
     }
 
 
+    // WARNING: Index::getAllLinks is not thread-safe with Index::addItems
+    //
+    // Returns, for every point in the index, the outgoing links on each level.
+    //
+    // Python return type:
+    //   { label: [ [nbr_label_l0, ...], [nbr_label_l1, ...], ... ], ... }
+    py::dict getAllLinks() const {
+        py::dict result;
+
+        if (!index_inited || !appr_alg) {
+            return result;
+        }
+
+        // Protect graph structure from concurrent modification while we traverse it.
+        std::unique_lock<std::mutex> templock(appr_alg->global);
+
+        for (const auto& kv : appr_alg->label_lookup_) {
+            hnswlib::labeltype label = kv.first;
+            hnswlib::tableint internal_id = kv.second;
+
+            // Skip elements that are currently marked as deleted
+            if (appr_alg->isMarkedDeleted(internal_id)) {
+                continue;
+            }
+
+            int max_level_for_point = appr_alg->element_levels_[internal_id];
+            py::list levels_py;
+            for (int level = 0; level <= max_level_for_point; ++level) {
+                hnswlib::linklistsizeint* ll = appr_alg->get_linklist_at_level(internal_id, level);
+                int sz = appr_alg->getListCount(ll);
+                hnswlib::tableint* neighbors = (hnswlib::tableint*)(ll + 1);
+
+                py::list neigh_labels;
+                for (int i = 0; i < sz; ++i) {
+                    hnswlib::tableint neigh_internal = neighbors[i];
+                    hnswlib::labeltype neigh_label = appr_alg->getExternalLabel(neigh_internal);
+                    neigh_labels.append(neigh_label);
+                }
+                levels_py.append(neigh_labels);
+            }
+
+            result[py::int_(label)] = levels_py;
+        }
+
+        return result;
+    }
+
+
     py::dict getAnnData() const { /* WARNING: Index::getAnnData is not thread-safe with Index::addItems */
         std::unique_lock <std::mutex> templock(appr_alg->global);
 
@@ -936,6 +984,9 @@ PYBIND11_PLUGIN(hnswlib) {
             py::arg("replace_deleted") = false)
         .def("get_items", &Index<float>::getData, py::arg("ids") = py::none(), py::arg("return_type") = "numpy")
         .def("get_ids_list", &Index<float>::getIdsList)
+        .def("get_all_links", &Index<float>::getAllLinks,
+             "Return all outgoing links for each point on each level as a dict:\n"
+             "  {label: [ [nbr_label_l0, ...], [nbr_label_l1, ...], ... ], ... }")
         .def("set_ef", &Index<float>::set_ef, py::arg("ef"))
         .def("set_num_threads", &Index<float>::set_num_threads, py::arg("num_threads"))
         .def("index_file_size", &Index<float>::indexFileSize)
