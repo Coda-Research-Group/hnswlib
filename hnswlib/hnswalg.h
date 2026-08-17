@@ -223,7 +223,7 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
     }
 
     std::priority_queue<std::pair<dist_t, tableint>, std::vector<std::pair<dist_t, tableint>>, CompareByFirst>
-    searchBaseLayer(tableint ep_id, const void *data_point, int layer) {
+    searchBaseLayer(tableint ep_id, const void *data_point, int layer, AddPointMetrics* metrics = nullptr) {
         VisitedList *vl = visited_list_pool_->getFreeVisitedList();
         vl_type *visited_array = vl->mass;
         vl_type visited_array_tag = vl->curV;
@@ -242,6 +242,7 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
             candidateSet.emplace(-lowerBound, ep_id);
         }
         visited_array[ep_id] = visited_array_tag;
+        if (metrics) metrics->candidates_visited++;
 
         while (!candidateSet.empty()) {
             std::pair<dist_t, tableint> curr_el_pair = candidateSet.top();
@@ -279,6 +280,7 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
 #endif
                 if (visited_array[candidate_id] == visited_array_tag) continue;
                 visited_array[candidate_id] = visited_array_tag;
+                if (metrics) metrics->candidates_visited++;
                 char *currObj1 = (getDataByInternalId(candidate_id));
 
                 dist_t dist1 = fstdistfunc_(data_point, currObj1, dist_func_param_);
@@ -296,6 +298,9 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
 
                     if (!top_candidates.empty())
                         lowerBound = top_candidates.top().first;
+                } else {
+                    // Candidate was pruned by the pruning rule
+                    if (metrics) metrics->candidates_pruned++;
                 }
             }
         }
@@ -442,13 +447,19 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
 
     void getNeighborsByHeuristic2(
         std::priority_queue<std::pair<dist_t, tableint>, std::vector<std::pair<dist_t, tableint>>, CompareByFirst> &top_candidates,
-        const size_t M) {
+        const size_t M,
+        AddPointMetrics* metrics = nullptr,
+        bool collect_stats = false,
+        bool enable_pruning = true) {
         if (top_candidates.size() < M) {
             return;
         }
 
         std::priority_queue<std::pair<dist_t, tableint>> queue_closest;
         std::vector<std::pair<dist_t, tableint>> return_list;
+        size_t good_count = 0;
+        size_t not_good_count = 0;
+        
         while (top_candidates.size() > 0) {
             queue_closest.emplace(-top_candidates.top().first, top_candidates.top().second);
             top_candidates.pop();
@@ -467,14 +478,21 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
                         fstdistfunc_(getDataByInternalId(second_pair.second),
                                         getDataByInternalId(curent_pair.second),
                                         dist_func_param_);
-                if (curdist < dist_to_query) {
+                if (enable_pruning && curdist < dist_to_query) {
                     good = false;
                     break;
                 }
             }
             if (good) {
                 return_list.push_back(curent_pair);
+                if (collect_stats) good_count++;
+            } else {
+                if (collect_stats) not_good_count++;
             }
+        }
+
+        if (metrics && collect_stats) {
+            metrics->heuristic_good_not_good_counts.emplace_back(good_count, not_good_count);
         }
 
         for (std::pair<dist_t, tableint> curent_pair : return_list) {
@@ -508,9 +526,13 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
         tableint cur_c,
         std::priority_queue<std::pair<dist_t, tableint>, std::vector<std::pair<dist_t, tableint>>, CompareByFirst> &top_candidates,
         int level,
-        bool isUpdate) {
+        bool isUpdate,
+        AddPointMetrics* metrics = nullptr,
+        bool enable_pruning = true) {
+        // START OF THE PROBLEMATIC PART
+        const size_t top_candidates_size_at_entry = top_candidates.size();
         size_t Mcurmax = level ? maxM_ : maxM0_;
-        getNeighborsByHeuristic2(top_candidates, M_);
+        getNeighborsByHeuristic2(top_candidates, M_, metrics, true, enable_pruning);
         if (top_candidates.size() > M_)
             throw std::runtime_error("Should be not be more than M_ candidates returned by the heuristic");
 
@@ -520,6 +542,8 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
             selectedNeighbors.push_back(top_candidates.top().second);
             top_candidates.pop();
         }
+        if (metrics) metrics->mutual_connect_sizes.emplace_back(top_candidates_size_at_entry, selectedNeighbors.size());
+        // END OF THE PROBLEMATIC PART
 
         tableint next_closest_entry_point = selectedNeighbors.back();
 
@@ -600,7 +624,7 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
                                                 dist_func_param_), data[j]);
                     }
 
-                    getNeighborsByHeuristic2(candidates, Mcurmax);
+                    getNeighborsByHeuristic2(candidates, Mcurmax, metrics, false, enable_pruning);
 
                     int indx = 0;
                     while (candidates.size() > 0) {
@@ -951,7 +975,8 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
     * Adds point. Updates the point if it is already in the index.
     * If replacement of deleted elements is enabled: replaces previously deleted point if any, updating it with new point
     */
-    void addPoint(const void *data_point, labeltype label, bool replace_deleted = false) {
+    AddPointMetrics addPoint(const void *data_point, labeltype label, bool replace_deleted = false, bool enable_pruning = true) override {
+        AddPointMetrics metrics;
         if ((allow_replace_deleted_ == false) && (replace_deleted == true)) {
             throw std::runtime_error("Replacement of deleted elements is disabled in constructor");
         }
@@ -959,8 +984,9 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
         // lock all operations with element by label
         std::unique_lock <std::mutex> lock_label(getLabelOpMutex(label));
         if (!replace_deleted) {
-            addPoint(data_point, label, -1);
-            return;
+            AddPointMetrics add_metrics;
+            addPoint(data_point, label, -1, &add_metrics, enable_pruning);
+            return add_metrics;
         }
         // check if there is vacant place
         tableint internal_id_replaced;
@@ -975,7 +1001,9 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
         // if there is no vacant place then add or update point
         // else add point to vacant place
         if (!is_vacant_place) {
-            addPoint(data_point, label, -1);
+            AddPointMetrics add_metrics;
+            addPoint(data_point, label, -1, &add_metrics, enable_pruning);
+            return add_metrics;
         } else {
             // we assume that there are no concurrent operations on deleted element
             labeltype label_replaced = getExternalLabel(internal_id_replaced);
@@ -987,12 +1015,13 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
             lock_table.unlock();
 
             unmarkDeletedInternal(internal_id_replaced);
-            updatePoint(data_point, internal_id_replaced, 1.0);
+            updatePoint(data_point, internal_id_replaced, 1.0, &metrics, enable_pruning);
+            return metrics;
         }
     }
 
 
-    void updatePoint(const void *dataPoint, tableint internalId, float updateNeighborProbability) {
+    void updatePoint(const void *dataPoint, tableint internalId, float updateNeighborProbability, AddPointMetrics* metrics = nullptr, bool enable_pruning = true) {
         // update the feature vector associated with existing point with new vector
         memcpy(getDataByInternalId(internalId), dataPoint, data_size_);
 
@@ -1012,9 +1041,11 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
                 continue;
 
             sCand.insert(internalId);
+            if (metrics) metrics->candidates_visited++;
 
             for (auto&& elOneHop : listOneHop) {
                 sCand.insert(elOneHop);
+                if (metrics) metrics->candidates_visited++;
 
                 if (distribution(update_probability_generator_) > updateNeighborProbability)
                     continue;
@@ -1024,6 +1055,7 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
                 std::vector<tableint> listTwoHop = getConnectionsWithLock(elOneHop, layer);
                 for (auto&& elTwoHop : listTwoHop) {
                     sCand.insert(elTwoHop);
+                    if (metrics) metrics->candidates_visited++;
                 }
             }
 
@@ -1045,12 +1077,15 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
                         if (distance < candidates.top().first) {
                             candidates.pop();
                             candidates.emplace(distance, cand);
+                        } else {
+                            // Candidate was pruned by the pruning rule
+                            if (metrics) metrics->candidates_pruned++;
                         }
                     }
                 }
 
                 // Retrieve neighbours using heuristic and set connections.
-                getNeighborsByHeuristic2(candidates, layer == 0 ? maxM0_ : maxM_);
+                getNeighborsByHeuristic2(candidates, layer == 0 ? maxM0_ : maxM_, metrics, false, enable_pruning);
 
                 {
                     std::unique_lock <std::mutex> lock(link_list_locks_[neigh]);
@@ -1067,7 +1102,7 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
             }
         }
 
-        repairConnectionsForUpdate(dataPoint, entryPointCopy, internalId, elemLevel, maxLevelCopy);
+        repairConnectionsForUpdate(dataPoint, entryPointCopy, internalId, elemLevel, maxLevelCopy, metrics, enable_pruning);
     }
 
 
@@ -1076,7 +1111,9 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
         tableint entryPointInternalId,
         tableint dataPointInternalId,
         int dataPointLevel,
-        int maxLevel) {
+        int maxLevel,
+        AddPointMetrics* metrics = nullptr,
+        bool enable_pruning = true) {
         tableint currObj = entryPointInternalId;
         if (dataPointLevel < maxLevel) {
             dist_t curdist = fstdistfunc_(dataPoint, getDataByInternalId(currObj), dist_func_param_);
@@ -1097,6 +1134,7 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
                         _mm_prefetch(getDataByInternalId(*(datal + i + 1)), _MM_HINT_T0);
 #endif
                         tableint cand = datal[i];
+                        if (metrics) metrics->candidates_visited++;
                         dist_t d = fstdistfunc_(dataPoint, getDataByInternalId(cand), dist_func_param_);
                         if (d < curdist) {
                             curdist = d;
@@ -1113,7 +1151,7 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
 
         for (int level = dataPointLevel; level >= 0; level--) {
             std::priority_queue<std::pair<dist_t, tableint>, std::vector<std::pair<dist_t, tableint>>, CompareByFirst> topCandidates = searchBaseLayer(
-                    currObj, dataPoint, level);
+                    currObj, dataPoint, level, metrics);
 
             std::priority_queue<std::pair<dist_t, tableint>, std::vector<std::pair<dist_t, tableint>>, CompareByFirst> filteredTopCandidates;
             while (topCandidates.size() > 0) {
@@ -1133,7 +1171,7 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
                         filteredTopCandidates.pop();
                 }
 
-                currObj = mutuallyConnectNewElement(dataPoint, dataPointInternalId, filteredTopCandidates, level, true);
+                currObj = mutuallyConnectNewElement(dataPoint, dataPointInternalId, filteredTopCandidates, level, true, metrics, enable_pruning);
             }
         }
     }
@@ -1150,7 +1188,7 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
     }
 
 
-    tableint addPoint(const void *data_point, labeltype label, int level) {
+    tableint addPoint(const void *data_point, labeltype label, int level, AddPointMetrics* metrics = nullptr, bool enable_pruning = true) {
         tableint cur_c = 0;
         {
             // Checking if the element with the same label already exists
@@ -1169,7 +1207,7 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
                 if (isMarkedDeleted(existingInternalId)) {
                     unmarkDeletedInternal(existingInternalId);
                 }
-                updatePoint(data_point, existingInternalId, 1.0);
+                updatePoint(data_point, existingInternalId, 1.0, metrics, enable_pruning);
 
                 return existingInternalId;
             }
@@ -1243,14 +1281,18 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
                 if (level > maxlevelcopy || level < 0)  // possible?
                     throw std::runtime_error("Level error");
 
+                AddPointMetrics level_metrics;
                 std::priority_queue<std::pair<dist_t, tableint>, std::vector<std::pair<dist_t, tableint>>, CompareByFirst> top_candidates = searchBaseLayer(
-                        currObj, data_point, level);
+                        currObj, data_point, level, &level_metrics);
                 if (epDeleted) {
                     top_candidates.emplace(fstdistfunc_(data_point, getDataByInternalId(enterpoint_copy), dist_func_param_), enterpoint_copy);
                     if (top_candidates.size() > ef_construction_)
                         top_candidates.pop();
                 }
-                currObj = mutuallyConnectNewElement(data_point, cur_c, top_candidates, level, false);
+                currObj = mutuallyConnectNewElement(data_point, cur_c, top_candidates, level, false, &level_metrics, enable_pruning);
+                if (metrics) {
+                    metrics->add(level_metrics);
+                }
             }
         } else {
             // Do nothing for the first element

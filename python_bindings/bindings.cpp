@@ -6,6 +6,7 @@
 #include "hnswlib.h"
 #include <thread>
 #include <atomic>
+#include <mutex>
 #include <stdlib.h>
 #include <assert.h>
 
@@ -248,7 +249,7 @@ class Index {
     }
 
 
-    void addItems(py::object input, py::object ids_ = py::none(), int num_threads = -1, bool replace_deleted = false) {
+    py::tuple addItems(py::object input, py::object ids_ = py::none(), int num_threads = -1, bool replace_deleted = false, bool enable_pruning = true) {
         py::array_t < dist_t, py::array::c_style | py::array::forcecast > items(input);
         auto buffer = items.request();
         if (num_threads <= 0)
@@ -267,6 +268,14 @@ class Index {
 
         std::vector<size_t> ids = get_input_ids_and_check_shapes(ids_, rows);
 
+        // Thread-safe metrics accumulation
+        std::atomic<size_t> total_candidates_visited{0};
+        std::atomic<size_t> total_candidates_pruned{0};
+        std::vector<std::pair<size_t, size_t>> all_mutual_connect_sizes;
+        std::vector<std::pair<size_t, size_t>> all_heuristic_good_not_good_counts;
+        std::mutex mutual_connect_mutex;
+        std::mutex heuristic_counts_mutex;
+
         {
             int start = 0;
             if (!ep_added) {
@@ -277,7 +286,13 @@ class Index {
                     normalize_vector(vector_data, norm_array.data());
                     vector_data = norm_array.data();
                 }
-                appr_alg->addPoint((void*)vector_data, (size_t)id, replace_deleted);
+                hnswlib::AddPointMetrics metrics = appr_alg->addPoint((void*)vector_data, (size_t)id, replace_deleted, enable_pruning);
+                total_candidates_visited += metrics.candidates_visited;
+                total_candidates_pruned += metrics.candidates_pruned;
+                for (const auto& p : metrics.mutual_connect_sizes)
+                    all_mutual_connect_sizes.push_back(p);
+                for (const auto& p : metrics.heuristic_good_not_good_counts)
+                    all_heuristic_good_not_good_counts.push_back(p);
                 start = 1;
                 ep_added = true;
             }
@@ -286,7 +301,19 @@ class Index {
             if (normalize == false) {
                 ParallelFor(start, rows, num_threads, [&](size_t row, size_t threadId) {
                     size_t id = ids.size() ? ids.at(row) : (cur_l + row);
-                    appr_alg->addPoint((void*)items.data(row), (size_t)id, replace_deleted);
+                    hnswlib::AddPointMetrics metrics = appr_alg->addPoint((void*)items.data(row), (size_t)id, replace_deleted, enable_pruning);
+                    total_candidates_visited += metrics.candidates_visited;
+                    total_candidates_pruned += metrics.candidates_pruned;
+                    {
+                        std::lock_guard<std::mutex> lock(mutual_connect_mutex);
+                        for (const auto& p : metrics.mutual_connect_sizes)
+                            all_mutual_connect_sizes.push_back(p);
+                    }
+                    {
+                        std::lock_guard<std::mutex> lock(heuristic_counts_mutex);
+                        for (const auto& p : metrics.heuristic_good_not_good_counts)
+                            all_heuristic_good_not_good_counts.push_back(p);
+                    }
                     });
             } else {
                 std::vector<float> norm_array(num_threads * dim);
@@ -296,11 +323,33 @@ class Index {
                     normalize_vector((float*)items.data(row), (norm_array.data() + start_idx));
 
                     size_t id = ids.size() ? ids.at(row) : (cur_l + row);
-                    appr_alg->addPoint((void*)(norm_array.data() + start_idx), (size_t)id, replace_deleted);
+                    hnswlib::AddPointMetrics metrics = appr_alg->addPoint((void*)(norm_array.data() + start_idx), (size_t)id, replace_deleted, enable_pruning);
+                    total_candidates_visited += metrics.candidates_visited;
+                    total_candidates_pruned += metrics.candidates_pruned;
+                    {
+                        std::lock_guard<std::mutex> lock(mutual_connect_mutex);
+                        for (const auto& p : metrics.mutual_connect_sizes)
+                            all_mutual_connect_sizes.push_back(p);
+                    }
+                    {
+                        std::lock_guard<std::mutex> lock(heuristic_counts_mutex);
+                        for (const auto& p : metrics.heuristic_good_not_good_counts)
+                            all_heuristic_good_not_good_counts.push_back(p);
+                    }
                     });
             }
             cur_l += rows;
         }
+
+        py::list mutual_connect_sizes_py;
+        for (const auto& p : all_mutual_connect_sizes)
+            mutual_connect_sizes_py.append(py::make_tuple(p.first, p.second));
+        
+        py::list heuristic_good_not_good_counts_py;
+        for (const auto& p : all_heuristic_good_not_good_counts)
+            heuristic_good_not_good_counts_py.append(py::make_tuple(p.first, p.second));
+        
+        return py::make_tuple(total_candidates_visited.load(), total_candidates_pruned.load(), mutual_connect_sizes_py, heuristic_good_not_good_counts_py);
     }
 
 
@@ -847,7 +896,7 @@ class BFIndex {
     }
 
 
-    void addItems(py::object input, py::object ids_ = py::none()) {
+    py::tuple addItems(py::object input, py::object ids_ = py::none()) {
         py::array_t < dist_t, py::array::c_style | py::array::forcecast > items(input);
         auto buffer = items.request();
         size_t rows, features;
@@ -858,19 +907,27 @@ class BFIndex {
 
         std::vector<size_t> ids = get_input_ids_and_check_shapes(ids_, rows);
 
+        size_t total_candidates_visited = 0;
+        size_t total_candidates_pruned = 0;
+
         {
             for (size_t row = 0; row < rows; row++) {
                 size_t id = ids.size() ? ids.at(row) : cur_l + row;
+                hnswlib::AddPointMetrics metrics;
                 if (!normalize) {
-                    alg->addPoint((void *) items.data(row), (size_t) id);
+                    metrics = alg->addPoint((void *) items.data(row), (size_t) id);
                 } else {
                     std::vector<float> normalized_vector(dim);
                     normalize_vector((float *)items.data(row), normalized_vector.data());
-                    alg->addPoint((void *) normalized_vector.data(), (size_t) id);
+                    metrics = alg->addPoint((void *) normalized_vector.data(), (size_t) id);
                 }
+                total_candidates_visited += metrics.candidates_visited;
+                total_candidates_pruned += metrics.candidates_pruned;
             }
             cur_l+=rows;
         }
+
+        return py::make_tuple(total_candidates_visited, total_candidates_pruned);
     }
 
 
@@ -981,7 +1038,8 @@ PYBIND11_PLUGIN(hnswlib) {
             py::arg("data"),
             py::arg("ids") = py::none(),
             py::arg("num_threads") = -1,
-            py::arg("replace_deleted") = false)
+            py::arg("replace_deleted") = false,
+            py::arg("enable_pruning") = true)
         .def("get_items", &Index<float>::getData, py::arg("ids") = py::none(), py::arg("return_type") = "numpy")
         .def("get_ids_list", &Index<float>::getIdsList)
         .def("get_all_links", &Index<float>::getAllLinks,
